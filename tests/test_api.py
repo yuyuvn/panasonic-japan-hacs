@@ -3,10 +3,15 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import aiohttp
 from custom_components.panasonic_japan.api import (
+    DEFAULT_REQUEST_TIMEOUT,
     PanasonicAPI,
     PanasonicAuthError,
     PanasonicConnectionError,
+    PanasonicMaintenanceError,
     PanasonicRequestError,
+    PanasonicServerError,
+    PanasonicTimeoutError,
+    PanasonicVersionUnsupportedError,
 )
 
 
@@ -205,3 +210,108 @@ def test_is_token_expiring_with_invalid_token():
     """不正な形式のアクセストークンが渡された場合に True を返すことを検証する。"""
     api = PanasonicAPI(access_token="invalid_token_format")
     assert api.is_token_expiring() is True
+
+
+async def test_error_json_version_unsupported_e400z999():
+    """400 + E400Z999 レスポンス時に PanasonicVersionUnsupportedError が送出されることを検証する。"""
+    mock_resp = MockClientResponse(
+        status=400,
+        json_data={"error": {"code": "E400Z999", "message": "Please update app"}},
+    )
+    session = create_mock_session(mock_resp)
+    api = PanasonicAPI(session=session, access_token="dummy_token")
+
+    with pytest.raises(PanasonicVersionUnsupportedError) as excinfo:
+        await api.get_device_status("app_1")
+    assert excinfo.value.error_code == "E400Z999"
+    assert excinfo.value.error_message == "Please update app"
+
+
+async def test_error_json_auth_e400z000():
+    """401 + E400Z000 (リフレッシュトークンなし) 時に PanasonicAuthError と error_code が取得できることを検証する。"""
+    mock_resp = MockClientResponse(
+        status=401,
+        json_data={"error": {"code": "E400Z000", "message": "Access token invalid"}},
+    )
+    session = create_mock_session(mock_resp)
+    api = PanasonicAPI(session=session, access_token="expired", refresh_token=None)
+
+    with pytest.raises(PanasonicAuthError) as excinfo:
+        await api.get_device_status("app_1")
+    assert excinfo.value.error_code == "E400Z000"
+
+
+async def test_error_json_fridge_timeout_r2e11_5_01507():
+    """502 + R2E11-5-01507 レスポンス時に PanasonicTimeoutError (ConnectionError系) が送出されることを検証する。"""
+    mock_resp = MockClientResponse(
+        status=502,
+        json_data={"code": "R2E11-5-01507", "message": "Device response timeout"},
+    )
+    session = create_mock_session(mock_resp)
+    api = PanasonicAPI(session=session, access_token="dummy_token")
+
+    with pytest.raises(PanasonicTimeoutError) as excinfo:
+        await api.get_device_status("app_1")
+    assert isinstance(excinfo.value, PanasonicConnectionError)
+    assert excinfo.value.error_code == "R2E11-5-01507"
+
+
+async def test_error_json_maintenance_503_and_r2e05_0_m0001():
+    """503 / R2E05-0-M0001 レスポンス時に PanasonicMaintenanceError が送出されることを検証する。"""
+    mock_resp = MockClientResponse(
+        status=503,
+        json_data={"code": "R2E05-0-M0001", "message": "LP Server Maintenance"},
+    )
+    session = create_mock_session(mock_resp)
+    api = PanasonicAPI(session=session, access_token="dummy_token")
+
+    with pytest.raises(PanasonicMaintenanceError) as excinfo:
+        await api.get_device_status("app_1")
+    assert excinfo.value.status_code == 503
+    assert excinfo.value.error_code == "R2E05-0-M0001"
+
+
+async def test_refresh_token_auth0_5xx_is_transient_not_auth_error():
+    """Auth0 リフレッシュ時の 5xx は認証失効ではなく一時的サーバーエラーとして扱われることを検証する。"""
+    mock_resp = MockClientResponse(status=502, text_data="Bad Gateway")
+    session = create_mock_session(mock_resp)
+    api = PanasonicAPI(session=session, access_token="old", refresh_token="valid_refresh")
+
+    with pytest.raises(PanasonicServerError) as excinfo:
+        await api.refresh_access_token(force=True)
+    assert not isinstance(excinfo.value, PanasonicAuthError)
+    assert excinfo.value.status_code == 502
+
+
+async def test_refresh_token_auth0_invalid_grant_raises_auth_error():
+    """Auth0 リフレッシュ時の invalid_grant は PanasonicAuthError となることを検証する。"""
+    mock_resp = MockClientResponse(
+        status=403,
+        json_data={"error": "invalid_grant", "error_description": "Unknown or invalid refresh token."},
+    )
+    session = create_mock_session(mock_resp)
+    api = PanasonicAPI(session=session, access_token="old", refresh_token="revoked_refresh")
+
+    with pytest.raises(PanasonicAuthError) as excinfo:
+        await api.refresh_access_token(force=True)
+    assert excinfo.value.error_code == "invalid_grant"
+
+
+async def test_empty_body_200_vs_204_and_default_timeout():
+    """200空ボディが {} に、204が None になり、デフォルトタイムアウトが60秒であることを検証する。"""
+    resp_200_empty = MockClientResponse(status=200, text_data="   ")
+    session = create_mock_session(resp_200_empty)
+    api = PanasonicAPI(session=session, access_token="dummy_token")
+
+    with patch.object(api, "ensure_token_valid", new=AsyncMock()):
+        res_200 = await api.control_device("app_1", {"eco": True})
+    assert res_200 == {}
+    call_kwargs = session.request.call_args.kwargs
+    assert call_kwargs["timeout"] == aiohttp.ClientTimeout(total=DEFAULT_REQUEST_TIMEOUT)
+    assert DEFAULT_REQUEST_TIMEOUT == 60
+
+    resp_204 = MockClientResponse(status=204, text_data="")
+    session.request = MagicMock(return_value=resp_204)
+    with patch.object(api, "ensure_token_valid", new=AsyncMock()):
+        res_204 = await api.control_device("app_1", {"eco": True})
+    assert res_204 is None

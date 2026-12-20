@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import secrets
+from collections.abc import Mapping
 from typing import Any
 from urllib.parse import parse_qs, quote, urlparse
 
@@ -346,46 +347,40 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             data=entry_data,
         )
 
-    async def async_step_reconfigure(
-        self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
-        """Handle reconfiguration - redo the login flow and update account tokens."""
-        # Generate new PKCE parameters
+    def _init_pkce_login_context(self) -> str:
+        """Generate PKCE parameters and store login URL in flow context."""
         code_verifier, code_challenge, state, nonce = self._generate_pkce()
-
         self.context["code_verifier"] = code_verifier
         self.context["state"] = state
         self.context["nonce"] = nonce
-        self.context["reconfigure"] = True
-
         login_url = self._generate_login_url(code_challenge, state, nonce)
         self.context["login_url"] = login_url
+        return login_url
 
-        return await self.async_step_reconfigure_callback()
-
-    async def async_step_reconfigure_callback(
-        self, user_input: dict[str, Any] | None = None
+    async def _async_handle_entry_update_callback(
+        self,
+        step_id: str,
+        existing_entry: config_entries.ConfigEntry,
+        user_input: dict[str, Any] | None = None,
     ) -> FlowResult:
-        """Handle callback URL entry during reconfiguration."""
-        errors = {}
-
+        """Handle callback URL entry to update tokens on an existing config entry."""
+        errors: dict[str, str] = {}
         login_url = self.context.get("login_url", "")
         code_verifier = self.context.get("code_verifier", "")
 
         if user_input is None:
             return self.async_show_form(
-                step_id="reconfigure_callback",
+                step_id=step_id,
                 data_schema=get_callback_schema(login_url),
                 description_placeholders={"login_url": login_url},
                 errors=errors,
             )
 
         callback_url = user_input.get("callback_url", "").strip()
-
         if not callback_url:
             errors["base"] = "callback_url_required"
             return self.async_show_form(
-                step_id="reconfigure_callback",
+                step_id=step_id,
                 data_schema=get_callback_schema(login_url),
                 description_placeholders={"login_url": login_url},
                 errors=errors,
@@ -395,7 +390,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if not code:
             errors["base"] = "invalid_callback_url"
             return self.async_show_form(
-                step_id="reconfigure_callback",
+                step_id=step_id,
                 data_schema=get_callback_schema(login_url),
                 description_placeholders={"login_url": login_url},
                 errors=errors,
@@ -403,11 +398,10 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         try:
             token_response = await self._exchange_code_for_tokens(code, code_verifier)
-
             if not token_response:
                 errors["base"] = "token_exchange_failed"
                 return self.async_show_form(
-                    step_id="reconfigure_callback",
+                    step_id=step_id,
                     data_schema=get_callback_schema(login_url),
                     description_placeholders={"login_url": login_url},
                     errors=errors,
@@ -415,32 +409,28 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
             access_token = token_response.get("access_token")
             refresh_token = token_response.get("refresh_token")
-
             if not access_token:
                 errors["base"] = "no_access_token"
                 return self.async_show_form(
-                    step_id="reconfigure_callback",
+                    step_id=step_id,
                     data_schema=get_callback_schema(login_url),
                     description_placeholders={"login_url": login_url},
                     errors=errors,
                 )
 
-            existing_entry = self._get_reconfigure_entry()
             current_identifier = existing_entry.data.get("identifier", "Account")
-            member_id = existing_entry.data.get("member_id")
-
-            # 再認証時にも家電リストを最新化
             session = async_get_clientsession(self.hass)
             api = PanasonicAPI(session=session, access_token=access_token)
             user_info = await api.get_user_info()
-            appliances = user_info.get("myAppliances", []) if user_info else existing_entry.data.get("appliances", [])
+            appliances = (
+                user_info.get("myAppliances", [])
+                if isinstance(user_info, dict) and "myAppliances" in user_info
+                else existing_entry.data.get("appliances", [])
+            )
 
-            new_data = {
-                CONF_ACCESS_TOKEN: access_token,
-                "member_id": member_id,
-                "identifier": current_identifier,
-                "appliances": appliances,
-            }
+            new_data = dict(existing_entry.data)
+            new_data[CONF_ACCESS_TOKEN] = access_token
+            new_data["appliances"] = appliances
             if refresh_token:
                 new_data["refresh_token"] = refresh_token
 
@@ -451,14 +441,49 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             )
 
         except Exception as err:
-            _LOGGER.exception("Unexpected exception during reconfigure: %s", err)
+            _LOGGER.exception("Unexpected exception during %s: %s", step_id, err)
             errors["base"] = "unknown"
             return self.async_show_form(
-                step_id="reconfigure_callback",
+                step_id=step_id,
                 data_schema=get_callback_schema(login_url),
                 description_placeholders={"login_url": login_url},
                 errors=errors,
             )
+
+    async def async_step_reauth(
+        self, entry_data: Mapping[str, Any]
+    ) -> FlowResult:
+        """Handle re-authentication initiated by Home Assistant."""
+        self._init_pkce_login_context()
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Handle callback URL entry during re-authentication."""
+        return await self._async_handle_entry_update_callback(
+            "reauth_confirm",
+            self._get_reauth_entry(),
+            user_input,
+        )
+
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Handle reconfiguration - redo the login flow and update account tokens."""
+        self._init_pkce_login_context()
+        self.context["reconfigure"] = True
+        return await self.async_step_reconfigure_callback()
+
+    async def async_step_reconfigure_callback(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Handle callback URL entry during reconfiguration."""
+        return await self._async_handle_entry_update_callback(
+            "reconfigure_callback",
+            self._get_reconfigure_entry(),
+            user_input,
+        )
 
     async def async_step_import(self, import_info: dict[str, Any]) -> FlowResult:
         """Handle import from configuration.yaml."""
