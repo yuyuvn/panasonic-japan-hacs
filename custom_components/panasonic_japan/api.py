@@ -14,6 +14,9 @@ import aiohttp
 from .const import (
     API_KEY,
     AUTH0_CLIENT_ID,
+    KAPF_API_BASE_URL,
+    KAPF_REQUEST_TIMEOUT,
+    KAPF_USER_AGENT,
     USER_AGENT,
     YEN_PER_KWH,
 )
@@ -275,6 +278,39 @@ class PanasonicAPI:
 
         return headers
 
+    def _get_kapf_headers(self, *, user_agent: str = KAPF_USER_AGENT) -> dict[str, str]:
+        """Get headers for KAPF common platform requests (without X-Reizo-Date)."""
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "X-API-Key": API_KEY,
+            "User-Agent": user_agent,
+        }
+        if self._access_token:
+            headers["Authorization"] = f"Bearer {self._access_token}"
+        return headers
+
+    async def _make_kapf_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_payload: dict[str, Any] | None = None,
+        timeout: int = KAPF_REQUEST_TIMEOUT,
+        user_agent: str = KAPF_USER_AGENT,
+    ) -> Any:
+        """Execute a KAPF API request using common KAPF headers."""
+        url = f"{KAPF_API_BASE_URL}/{path.lstrip('/')}"
+        return await self._make_request(
+            method,
+            url,
+            headers=self._get_kapf_headers(user_agent=user_agent),
+            params=params,
+            json=json_payload,
+            timeout=timeout,
+        )
+
     async def _make_request(
         self,
         method: str,
@@ -362,12 +398,24 @@ class PanasonicAPI:
 
     async def get_user_info(self) -> dict[str, Any]:
         """Get user information and list of appliances."""
-        url = user_info_url()
-        headers = self._get_headers(include_reizo_date=False)
-        headers["X-API-Key"] = API_KEY
-        headers["User-Agent"] = USER_AGENT
+        return await self._make_kapf_request(
+            "GET",
+            "user/info",
+            timeout=DEFAULT_REQUEST_TIMEOUT,
+            user_agent=USER_AGENT,
+        )
 
-        return await self._make_request("GET", url, headers=headers, timeout=DEFAULT_REQUEST_TIMEOUT)
+    async def get_registered_devices(
+        self, is_iot_device: bool | None = None
+    ) -> dict[str, Any]:
+        """GET device/registered — get registered appliances from KAPF."""
+        params = (
+            {"isIotDevice": "true" if is_iot_device else "false"}
+            if is_iot_device is not None
+            else None
+        )
+        res = await self._make_kapf_request("GET", "device/registered", params=params)
+        return res if isinstance(res, dict) else {}
 
     async def get_device_status(self, appliance_id: str) -> dict[str, Any]:
         """Get device status."""

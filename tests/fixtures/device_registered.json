@@ -1,0 +1,26 @@
+{
+  "products": [
+    {
+      "applianceId": "fridge_001+abc/def",
+      "eoj": "03B7",
+      "categoryId": "153",
+      "productCode": "NR-F607HPX-N",
+      "productName": "冷蔵庫",
+      "nickname": "キッチンの冷蔵庫",
+      "isIoTDevice": true,
+      "initializeFlg": false,
+      "repairStatus": "initial"
+    },
+    {
+      "applianceId": "rc_001",
+      "eoj": "03BB",
+      "categoryId": "101",
+      "productCode": "SR-VSX101",
+      "productName": "可変圧力IHジャー炊飯器",
+      "nickname": "炊飯器",
+      "isIoTDevice": true,
+      "initializeFlg": false,
+      "repairStatus": "initial"
+    }
+  ]
+}

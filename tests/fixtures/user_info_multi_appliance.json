@@ -1,0 +1,43 @@
+{
+  "version": "1.0",
+  "agrmntFlg": "1",
+  "agrmntDate": "2026-01-01T00:00:00+09:00",
+  "myAppliances": [
+    {
+      "eoj": "03B7",
+      "info": {
+        "applianceId": "fridge_001+abc/def",
+        "productCode": "NR-F607HPX-N",
+        "uniqueId": "uid_fridge_001",
+        "geminiId": ""
+      }
+    },
+    {
+      "eoj": "03BB",
+      "info": {
+        "applianceId": "rc_001",
+        "productCode": "SR-VSX101",
+        "uniqueId": "uid_rc_001",
+        "geminiId": ""
+      }
+    },
+    {
+      "eoj": "03AC",
+      "info": {
+        "applianceId": "ac_001",
+        "productCode": "NF-AC1000",
+        "uniqueId": "uid_ac_001",
+        "geminiId": ""
+      }
+    },
+    {
+      "eoj": "HEMS_DW",
+      "info": {
+        "applianceId": "dw_001",
+        "productCode": "NP-TZ300",
+        "uniqueId": "uid_dw_001",
+        "geminiId": ""
+      }
+    }
+  ]
+}

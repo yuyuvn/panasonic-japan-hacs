@@ -32,6 +32,7 @@ from .const import (
     PUSH_KIND_WATER_SHORTAGE,
     PUSH_KIND_COOLOVEN_CHANGED,
 )
+from .utils import is_fridge_eoj
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -234,18 +235,29 @@ class PanasonicPushHandler:
             )
             _LOGGER.info("Push term registered: %s", term_id)
 
-        # Link the push term to all registered appliances
+        # Link the push term only to supported refrigerators (REIZO API endpoint)
         appliances: list[dict[str, Any]] = self.config_entry.data.get("appliances", [])
         for appliance in appliances:
             info = appliance.get("info", {})
             appliance_id = info.get("applianceId") or appliance.get("appliance_id")
+            eoj = appliance.get("eoj") or info.get("eoj")
 
-            if appliance_id:
-                try:
-                    await self.api.link_push_to_device(appliance_id, term_id)
-                    _LOGGER.debug("Push term linked to device %s", appliance_id)
-                except Exception as err:
-                    _LOGGER.warning("Failed to link push term to device %s: %s", appliance_id, err)
+            if not appliance_id:
+                continue
+
+            if not is_fridge_eoj(eoj):
+                _LOGGER.debug(
+                    "Skipping REIZO push link for non-fridge appliance %s (eoj=%s)",
+                    appliance_id,
+                    eoj,
+                )
+                continue
+
+            try:
+                await self.api.link_push_to_device(appliance_id, term_id)
+                _LOGGER.debug("Push term linked to device %s", appliance_id)
+            except Exception as err:
+                _LOGGER.warning("Failed to link push term to device %s: %s", appliance_id, err)
 
         await self._client.start()
         _LOGGER.info("Push notification listener started (term_id=%s)", term_id)
