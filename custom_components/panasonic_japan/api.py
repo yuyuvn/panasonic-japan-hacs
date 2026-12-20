@@ -435,6 +435,121 @@ class PanasonicAPI:
         )
         return res if isinstance(res, dict) else None
 
+    async def _request_optional_dict(
+        self,
+        method: str,
+        url: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Execute an optional endpoint request, returning {} on 400/404 or empty response."""
+        try:
+            res = await self._make_request(
+                method,
+                url,
+                headers=self._get_headers(),
+                params=params,
+                json=json_payload,
+                timeout=DEFAULT_REQUEST_TIMEOUT,
+            )
+            return res if isinstance(res, dict) else {}
+        except PanasonicRequestError as err:
+            if (
+                not isinstance(err, (PanasonicServerError, PanasonicVersionUnsupportedError))
+                and err.status_code in (400, 404)
+            ):
+                _LOGGER.debug(
+                    "Optional endpoint %s returned HTTP %s: %s",
+                    url,
+                    err.status_code,
+                    err,
+                )
+                return {}
+            raise
+
+    async def get_device_error(self, appliance_id: str) -> dict[str, Any]:
+        """GET /devices/{id}/error — get fridge error information."""
+        url = device_url(appliance_id, "error")
+        return await self._request_optional_dict("GET", url)
+
+    async def get_device_mac_address(self, appliance_id: str) -> dict[str, Any]:
+        """GET /devices/{id}/macaddress — get fridge MAC address."""
+        url = device_url(appliance_id, "macaddress")
+        return await self._request_optional_dict("GET", url)
+
+    async def get_ai_econavi_settings(
+        self, appliance_id: str, term_id: str = ""
+    ) -> dict[str, Any]:
+        """GET /devices/{id}/aieconavi/settings — get AI EcoNavi settings."""
+        url = device_url(appliance_id, "aieconavi", "settings")
+        params = {"term_id": term_id} if term_id else None
+        return await self._request_optional_dict("GET", url, params=params)
+
+    async def update_ai_econavi_settings(
+        self, appliance_id: str, payload: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """PUT /devices/{id}/aieconavi/settings — update AI EcoNavi settings."""
+        await self.ensure_token_valid()
+        url = device_url(appliance_id, "aieconavi", "settings")
+        res = await self._make_request(
+            "PUT",
+            url,
+            headers=self._get_headers(),
+            json=payload,
+            timeout=DEFAULT_REQUEST_TIMEOUT,
+        )
+        return res if isinstance(res, dict) else None
+
+    async def control_ai_econavi(
+        self, appliance_id: str, aieconavi_id: str, aieconavi_control: str
+    ) -> dict[str, Any] | None:
+        """PUT /devices/{id}/aieconavi/control — start or stop AI EcoNavi mode."""
+        await self.ensure_token_valid()
+        url = device_url(appliance_id, "aieconavi", "control")
+        payload = {
+            "aieconavi_id": aieconavi_id,
+            "aieconavi_control": aieconavi_control,
+        }
+        res = await self._make_request(
+            "PUT",
+            url,
+            headers=self._get_headers(),
+            json=payload,
+            timeout=DEFAULT_REQUEST_TIMEOUT,
+        )
+        return res if isinstance(res, dict) else None
+
+    async def get_ai_econavi_condition(
+        self, appliance_id: str, aieconavi_id: str, term_id: str = ""
+    ) -> dict[str, Any]:
+        """GET /devices/{id}/aieconavi/condition — get AI EcoNavi operating condition."""
+        url = device_url(appliance_id, "aieconavi", "condition")
+        params: dict[str, str] = {"aieconavi_id": aieconavi_id}
+        if term_id:
+            params["term_id"] = term_id
+        return await self._request_optional_dict("GET", url, params=params)
+
+    async def get_ai_cooling_settings(self, appliance_id: str) -> dict[str, Any]:
+        """GET /devices/{id}/aicooling/settings — get AI Cooling settings."""
+        url = device_url(appliance_id, "aicooling", "settings")
+        return await self._request_optional_dict("GET", url)
+
+    async def update_ai_cooling_settings(
+        self, appliance_id: str, aicooling_status: bool
+    ) -> dict[str, Any] | None:
+        """PUT /devices/{id}/aicooling/settings — update AI Cooling settings."""
+        await self.ensure_token_valid()
+        url = device_url(appliance_id, "aicooling", "settings")
+        res = await self._make_request(
+            "PUT",
+            url,
+            headers=self._get_headers(),
+            json={"aicooling_status": bool(aicooling_status)},
+            timeout=DEFAULT_REQUEST_TIMEOUT,
+        )
+        return res if isinstance(res, dict) else None
+
     async def register_push_term(
         self, term_id: str, fcm_token: str, firebase_install_id: str
     ) -> dict[str, Any] | None:

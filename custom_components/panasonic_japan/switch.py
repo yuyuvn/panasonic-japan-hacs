@@ -26,6 +26,7 @@ class PanasonicSwitchDescription(SwitchEntityDescription):
     status_key: str = ""
     data_source: str = "device_status"
     required_function: str | None = None
+    control_id: str | None = None
 
 
 SWITCHES: tuple[PanasonicSwitchDescription, ...] = (
@@ -97,7 +98,96 @@ SWITCHES: tuple[PanasonicSwitchDescription, ...] = (
         data_source="notification_settings",
         required_function="doorOpenInfo",
     ),
+    PanasonicSwitchDescription(
+        key="ai_cooling",
+        translation_key="ai_cooling",
+        icon="mdi:snowflake-thermometer",
+        status_key="aicooling_status",
+        entity_category=EntityCategory.CONFIG,
+        data_source="ai_cooling",
+        required_function="aiCooling",
+    ),
+    PanasonicSwitchDescription(
+        key="ai_econavi_house_sitting",
+        translation_key="ai_econavi_house_sitting",
+        icon="mdi:home-clock",
+        status_key="houseSitting",
+        entity_category=EntityCategory.CONFIG,
+        data_source="ai_econavi",
+        required_function="houseSitting",
+    ),
+    PanasonicSwitchDescription(
+        key="ai_econavi_house_sitting_auto",
+        translation_key="ai_econavi_house_sitting_auto",
+        icon="mdi:home-automation",
+        status_key="houseSittingAuto",
+        entity_category=EntityCategory.CONFIG,
+        data_source="ai_econavi",
+        required_function="houseSitting",
+    ),
+    PanasonicSwitchDescription(
+        key="ai_econavi_pre_cooling",
+        translation_key="ai_econavi_pre_cooling",
+        icon="mdi:snowflake-check",
+        status_key="preCooling",
+        entity_category=EntityCategory.CONFIG,
+        data_source="ai_econavi",
+        required_function="houseSitting",
+    ),
+    PanasonicSwitchDescription(
+        key="ai_econavi_pre_cooling_auto",
+        translation_key="ai_econavi_pre_cooling_auto",
+        icon="mdi:auto-fix",
+        status_key="preCoolingAuto",
+        entity_category=EntityCategory.CONFIG,
+        data_source="ai_econavi",
+        required_function="houseSitting",
+    ),
+    PanasonicSwitchDescription(
+        key="house_sitting_control",
+        translation_key="house_sitting_control",
+        icon="mdi:home-export-outline",
+        status_key="house_sitting_status",
+        data_source="ai_econavi_control",
+        required_function="houseSitting",
+        control_id="houseSitting",
+    ),
+    PanasonicSwitchDescription(
+        key="pre_cooling_control",
+        translation_key="pre_cooling_control",
+        icon="mdi:snowflake-alert",
+        status_key="pre_cooling_status",
+        data_source="ai_econavi_control",
+        required_function="houseSitting",
+        control_id="preCooling",
+    ),
+    PanasonicSwitchDescription(
+        key="winter_setting_control",
+        translation_key="winter_setting_control",
+        icon="mdi:weather-snowy",
+        status_key="winter_setting_status",
+        data_source="ai_econavi_control",
+        required_function="houseSitting",
+        control_id="winterSetting",
+    ),
 )
+
+
+def _has_param_item(source_dict: dict[str, Any], param_name: str) -> bool:
+    """Return True if param_list contains an entry matching param_name."""
+    param_list = source_dict.get("param_list", [])
+    return any(
+        isinstance(item, dict) and item.get("param_name") == param_name
+        for item in param_list
+    )
+
+
+def _get_param_item_value(source_dict: dict[str, Any], param_name: str) -> bool:
+    """Get boolean param_value from param_list."""
+    for item in source_dict.get("param_list", []):
+        if isinstance(item, dict) and item.get("param_name") == param_name:
+            return bool(item.get("param_value", False))
+    return False
 
 
 async def async_setup_entry(
@@ -114,6 +204,8 @@ async def async_setup_entry(
             data = coordinator.data or {}
             device_status = data.get("device_status", {})
             notification_settings = data.get("notification_settings", {})
+            ai_cooling = data.get("ai_cooling", {})
+            ai_econavi = data.get("ai_econavi", {})
 
             for description in SWITCHES:
                 if description.required_function and not coordinator.is_function_supported(
@@ -122,12 +214,13 @@ async def async_setup_entry(
                     continue
 
                 if description.data_source == "notification_settings":
-                    param_list = notification_settings.get("param_list", [])
-                    exists = any(
-                        item.get("param_name") == description.status_key
-                        for item in param_list
-                    )
-                    if exists:
+                    if _has_param_item(notification_settings, description.status_key):
+                        entities.append(PanasonicSwitch(coordinator, description))
+                elif description.data_source == "ai_econavi":
+                    if _has_param_item(ai_econavi, description.status_key):
+                        entities.append(PanasonicSwitch(coordinator, description))
+                elif description.data_source == "ai_cooling":
+                    if description.status_key in ai_cooling:
                         entities.append(PanasonicSwitch(coordinator, description))
                 else:
                     if description.status_key in device_status:
@@ -157,15 +250,14 @@ class PanasonicSwitch(PanasonicEntity, SwitchEntity):
     def is_on(self) -> bool | None:
         """Return current state."""
         data = self.coordinator.data or {}
-        if self.entity_description.data_source == "notification_settings":
-            param_list = data.get("notification_settings", {}).get("param_list", [])
-            for item in param_list:
-                if item.get("param_name") == self.entity_description.status_key:
-                    return item.get("param_value")
-            return False
+        source = self.entity_description.data_source
+        if source in ("notification_settings", "ai_econavi"):
+            return _get_param_item_value(data.get(source, {}), self.entity_description.status_key)
+        if source == "ai_cooling":
+            return bool(data.get("ai_cooling", {}).get(self.entity_description.status_key, False))
 
-        # 通常のデバイスステータスの場合
-        return self.coordinator.data.get("device_status", {}).get(self.entity_description.status_key)
+        # device_status / ai_econavi_control
+        return data.get("device_status", {}).get(self.entity_description.status_key)
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn on."""
@@ -178,31 +270,38 @@ class PanasonicSwitch(PanasonicEntity, SwitchEntity):
     async def _control(self, payload: dict[str, Any]) -> None:
         """Send command to device or update notification settings."""
         data = self.coordinator.data or {}
-        if self.entity_description.data_source == "notification_settings":
-            current_settings = dict(data.get("notification_settings", {}))
-            
-            target_key = self.entity_description.status_key
-            target_value = payload.get(target_key)
+        source = self.entity_description.data_source
+        target_key = self.entity_description.status_key
+        target_value = bool(payload.get(target_key))
 
+        if source == "notification_settings":
+            current_settings = dict(data.get("notification_settings", {}))
             if "param_list" in current_settings:
                 for item in current_settings["param_list"]:
                     if item.get("param_name") == target_key:
                         item["param_value"] = target_value
-                        
                         if target_key == "doorOpenInfo":
                             if target_value is True:
                                 if "param_time" not in item or not item["param_time"]:
                                     item["param_time"] = 1
                             else:
-                                # OFF時は param_time を削除する
                                 if "param_time" in item:
                                     del item["param_time"]
                         break
-            
+
             await self.coordinator.api.update_notification_settings(
                 self.coordinator.appliance_id,
                 current_settings,
             )
             await self.coordinator.async_request_refresh()
+        elif source == "ai_cooling":
+            await self.coordinator.async_set_ai_cooling(target_value)
+        elif source == "ai_econavi":
+            await self.coordinator.async_set_ai_econavi_setting(target_key, target_value)
+        elif source == "ai_econavi_control" and self.entity_description.control_id:
+            await self.coordinator.async_control_ai_econavi(
+                self.entity_description.control_id,
+                "start" if target_value else "stop",
+            )
         else:
             await self.coordinator.async_control_device(payload)
