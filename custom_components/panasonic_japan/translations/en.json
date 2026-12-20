@@ -1,6 +1,16 @@
 {
   "config": {
     "step": {
+      "reauth_confirm": {
+        "title": "Re-authenticate Panasonic Japan",
+        "description": "Your Panasonic account session has expired. Please re-authenticate to restore connection.\n\n**Step 1:** Click [here to open the login page]({login_url}) or copy the URL below to open it in your browser:\n\n**Login URL:**\n`{login_url}`\n\n**Step 2:** After logging in, copy the entire callback URL and paste it below.",
+        "data": {
+          "callback_url": "Callback URL"
+        },
+        "data_description": {
+          "callback_url": "Paste the complete callback URL you received after logging in"
+        }
+      },
       "reconfigure_callback": {
         "title": "Re-authenticate Panasonic Japan",
         "description": "Re-authenticate your Panasonic account to update the access token.\n\n**Step 1:** Click [here to open the login page]({login_url}) or copy the URL below to open it in your browser:\n\n**Login URL:**\n`{login_url}`\n\n**Step 2:** After logging in, copy the entire callback URL and paste it below.",
@@ -42,7 +52,8 @@
       "unknown": "Unexpected error occurred"
     },
     "abort": {
-      "already_configured": "This account is already configured"
+      "already_configured": "This account is already configured",
+      "reauth_successful": "Re-authentication was successful"
     }
   },
   "entity": {

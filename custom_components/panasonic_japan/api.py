@@ -29,10 +29,34 @@ from .utils import (
 _LOGGER = logging.getLogger(__name__)
 
 DEFAULT_TOKEN_MARGIN_SECONDS = 300
+DEFAULT_REQUEST_TIMEOUT = 60
+
+AUTH0_PERMANENT_ERROR_CODES = frozenset(
+    {
+        "invalid_grant",
+        "invalid_token",
+        "unauthorized_client",
+        "access_denied",
+        "invalid_request",
+    }
+)
 
 
 class PanasonicAPIError(Exception):
     """Base exception for Panasonic API errors."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        error_code: str | None = None,
+        error_message: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.error_code = error_code
+        self.error_message = error_message
 
 
 class PanasonicAuthError(PanasonicAPIError):
@@ -43,8 +67,125 @@ class PanasonicConnectionError(PanasonicAPIError):
     """Network-level failure (timeout, connection refused, etc.)."""
 
 
+class PanasonicTimeoutError(PanasonicConnectionError):
+    """Device or API communication timeout (e.g. R2E11-5-01507)."""
+
+
 class PanasonicRequestError(PanasonicAPIError):
     """HTTP request failed with a non-auth error status."""
+
+
+class PanasonicServerError(PanasonicRequestError):
+    """Transient 5xx server error."""
+
+
+class PanasonicMaintenanceError(PanasonicServerError):
+    """Server or LP maintenance error (HTTP 503 / R2E05-0-M0001)."""
+
+
+class PanasonicVersionUnsupportedError(PanasonicRequestError):
+    """Client app version / User-Agent unsupported (HTTP 400 / E400Z999)."""
+
+
+def _parse_error_payload(text: str) -> tuple[str | None, str | None]:
+    """Extract (error_code, error_message) from Panasonic or Auth0 JSON error bodies."""
+    if not text or not text.strip():
+        return None, None
+    try:
+        data = json.loads(text)
+    except Exception:
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+
+    err_obj = data.get("error")
+    if isinstance(err_obj, dict):
+        code = err_obj.get("code")
+        msg = err_obj.get("message") or err_obj.get("description")
+        return (
+            str(code) if code is not None else None,
+            str(msg) if msg is not None else None,
+        )
+    if isinstance(err_obj, str):
+        msg = data.get("error_description") or data.get("message") or data.get("description")
+        return err_obj, (str(msg) if msg is not None else None)
+
+    code = data.get("code")
+    msg = data.get("message") or data.get("description")
+    return (
+        str(code) if code is not None else None,
+        str(msg) if msg is not None else None,
+    )
+
+
+def _build_http_error(
+    status: int,
+    method: str,
+    url: str,
+    text: str,
+    *,
+    is_auth_request: bool = False,
+) -> PanasonicAPIError:
+    """Parse HTTP error response body and map it to a structured PanasonicAPIError."""
+    error_code, error_message = _parse_error_payload(text)
+    if error_code and error_message:
+        detail = f" [{error_code}] {error_message}"
+    elif error_code:
+        detail = f" [{error_code}]"
+    elif error_message:
+        detail = f" ({error_message})"
+    else:
+        detail = ""
+
+    kwargs: dict[str, Any] = {
+        "status_code": status,
+        "error_code": error_code,
+        "error_message": error_message,
+    }
+
+    if is_auth_request:
+        if status == 503:
+            return PanasonicMaintenanceError(
+                f"Auth0 service under maintenance (HTTP {status}){detail}", **kwargs
+            )
+        if status >= 500:
+            return PanasonicServerError(
+                f"Auth0 temporary server error (HTTP {status}){detail}", **kwargs
+            )
+        if status in (400, 401, 403) or error_code in AUTH0_PERMANENT_ERROR_CODES:
+            return PanasonicAuthError(
+                f"Token refresh rejected by Auth0 (HTTP {status}){detail}", **kwargs
+            )
+        return PanasonicRequestError(
+            f"HTTP {status} for {method} {url}{detail}", **kwargs
+        )
+
+    if status in (401, 403) or error_code == "E400Z000":
+        return PanasonicAuthError(f"Authentication failed: {status}{detail}", **kwargs)
+
+    if error_code == "R2E11-5-01507":
+        return PanasonicTimeoutError(
+            f"Device or API communication timed out (HTTP {status}){detail}", **kwargs
+        )
+
+    if status == 400 and error_code == "E400Z999":
+        return PanasonicVersionUnsupportedError(
+            f"Client version / User-Agent unsupported (HTTP {status}){detail}", **kwargs
+        )
+
+    if status == 503:
+        return PanasonicMaintenanceError(
+            f"Service under maintenance (HTTP {status}){detail}", **kwargs
+        )
+
+    if status >= 500:
+        return PanasonicServerError(
+            f"HTTP {status} for {method} {url}{detail}", **kwargs
+        )
+
+    return PanasonicRequestError(
+        f"HTTP {status} for {method} {url}{detail}", **kwargs
+    )
 
 
 class PanasonicAPI:
@@ -144,7 +285,7 @@ class PanasonicAPI:
     ) -> Any:
         """Make an API request with standardized error handling and automatic retry on 401."""
         session = await self._get_session()
-        timeout_sec = kwargs.pop("timeout", 30)
+        timeout_sec = kwargs.pop("timeout", DEFAULT_REQUEST_TIMEOUT)
         timeout = aiohttp.ClientTimeout(total=timeout_sec)
 
         try:
@@ -178,21 +319,31 @@ class PanasonicAPI:
                             **kwargs,
                         )
 
-                    raise PanasonicAuthError(
-                        f"Authentication failed: {response.status}"
+                    err_text = await response.text()
+                    raise _build_http_error(
+                        response.status,
+                        method,
+                        url,
+                        err_text,
+                        is_auth_request=is_auth_request,
                     )
 
                 if response.status >= 400:
-                    raise PanasonicRequestError(
-                        f"HTTP {response.status} for {method} {url}"
+                    err_text = await response.text()
+                    raise _build_http_error(
+                        response.status,
+                        method,
+                        url,
+                        err_text,
+                        is_auth_request=is_auth_request,
                     )
 
                 if response.status == 204:
                     return None
 
                 text = await response.text()
-                if not text:
-                    return None
+                if not text or not text.strip():
+                    return {}
 
                 try:
                     return json.loads(text)
@@ -207,7 +358,7 @@ class PanasonicAPI:
     async def get_auth0_user_info(self) -> dict[str, Any]:
         """Get Auth0 user info including app_metadata and member_user_id."""
         url = auth0_userinfo_url()
-        return await self._make_request("GET", url, headers=self._get_headers(), timeout=30)
+        return await self._make_request("GET", url, headers=self._get_headers(), timeout=DEFAULT_REQUEST_TIMEOUT)
 
     async def get_user_info(self) -> dict[str, Any]:
         """Get user information and list of appliances."""
@@ -216,20 +367,20 @@ class PanasonicAPI:
         headers["X-API-Key"] = API_KEY
         headers["User-Agent"] = USER_AGENT
 
-        return await self._make_request("GET", url, headers=headers, timeout=30)
+        return await self._make_request("GET", url, headers=headers, timeout=DEFAULT_REQUEST_TIMEOUT)
 
     async def get_device_status(self, appliance_id: str) -> dict[str, Any]:
         """Get device status."""
         url = device_url(appliance_id, "status")
         return await self._make_request(
-            "GET", url, headers=self._get_headers(), params={"usages": "1"}, timeout=30
+            "GET", url, headers=self._get_headers(), params={"usages": "1"}, timeout=DEFAULT_REQUEST_TIMEOUT
         )
 
     async def get_device_settings(self, appliance_id: str) -> dict[str, Any]:
         """Get device control settings (usages=2 = VIEWED_SETTING_SCREEN)."""
         url = device_url(appliance_id, "status")
         return await self._make_request(
-            "GET", url, headers=self._get_headers(), params={"usages": "2"}, timeout=30
+            "GET", url, headers=self._get_headers(), params={"usages": "2"}, timeout=DEFAULT_REQUEST_TIMEOUT
         )
 
     async def control_device(self, appliance_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -237,14 +388,14 @@ class PanasonicAPI:
         await self.ensure_token_valid()
         url = device_url(appliance_id, "status")
         return await self._make_request(
-            "PUT", url, headers=self._get_headers(), json=payload, timeout=30
+            "PUT", url, headers=self._get_headers(), json=payload, timeout=DEFAULT_REQUEST_TIMEOUT
         )
 
     async def get_electricity_reduction(self, appliance_id: str) -> dict[str, Any]:
         """Get electricity cost reduction data."""
         url = device_url(appliance_id, "reduction")
         return await self._make_request(
-            "GET", url, headers=self._get_headers(), timeout=30
+            "GET", url, headers=self._get_headers(), timeout=DEFAULT_REQUEST_TIMEOUT
         )
 
     def calculate_electricity_usage(self, cost_reduction: int) -> float:
@@ -255,14 +406,14 @@ class PanasonicAPI:
         """Get device functions list."""
         url = product_url(appliance_id, "functions")
         return await self._make_request(
-            "GET", url, headers=self._get_headers(), timeout=30
+            "GET", url, headers=self._get_headers(), timeout=DEFAULT_REQUEST_TIMEOUT
         )
 
     async def get_door_open_info(self, appliance_id: str) -> dict[str, Any]:
         """Get door open count and monitoring information."""
         url = device_url(appliance_id, "dooropeninfo")
         return await self._make_request(
-            "GET", url, headers=self._get_headers(), timeout=30
+            "GET", url, headers=self._get_headers(), timeout=DEFAULT_REQUEST_TIMEOUT
         )
 
     async def get_notification_settings(self, appliance_id: str, term_id: str) -> dict[str, Any]:
@@ -272,7 +423,7 @@ class PanasonicAPI:
 
         url = device_url(appliance_id, "settings")
         res = await self._make_request(
-            "GET", url, headers=self._get_headers(), params={"term_id": term_id}, timeout=30
+            "GET", url, headers=self._get_headers(), params={"term_id": term_id}, timeout=DEFAULT_REQUEST_TIMEOUT
         )
         return res if isinstance(res, dict) else {}
 
@@ -280,7 +431,7 @@ class PanasonicAPI:
         """PUT /devices/{id}/settings — update notification settings."""
         url = device_url(appliance_id, "settings")
         res = await self._make_request(
-            "PUT", url, headers=self._get_headers(), json=payload, timeout=30
+            "PUT", url, headers=self._get_headers(), json=payload, timeout=DEFAULT_REQUEST_TIMEOUT
         )
         return res if isinstance(res, dict) else None
 
@@ -305,7 +456,7 @@ class PanasonicAPI:
 
         try:
             return await self._make_request(
-                "POST", url, json=data, headers=headers, timeout=30
+                "POST", url, json=data, headers=headers, timeout=DEFAULT_REQUEST_TIMEOUT
             )
         except PanasonicAPIError as err:
             _LOGGER.exception("Error registering push term: %s", err)
@@ -320,7 +471,7 @@ class PanasonicAPI:
                 url,
                 headers=self._get_headers(),
                 params={"term_id": term_id},
-                timeout=30,
+                timeout=DEFAULT_REQUEST_TIMEOUT,
             )
         except PanasonicAPIError as err:
             _LOGGER.exception("Error linking push term to device: %s", err)
@@ -354,14 +505,17 @@ class PanasonicAPI:
                 auth0_token_url(),
                 data=data,
                 headers=headers,
-                timeout=30,
+                timeout=DEFAULT_REQUEST_TIMEOUT,
                 is_auth_request=True,
                 retry_on_401=False,
             )
         except PanasonicConnectionError as err:
-            raise PanasonicConnectionError(f"Network error during token refresh: {err}") from err
-        except PanasonicRequestError as err:
-            raise PanasonicAuthError(f"Token refresh rejected by Auth0: {err}") from err
+            raise PanasonicConnectionError(
+                f"Network error during token refresh: {err}",
+                status_code=err.status_code,
+                error_code=err.error_code,
+                error_message=err.error_message,
+            ) from err
 
         if not isinstance(token_data, dict):
             raise PanasonicAuthError("Token refresh returned invalid response format")
