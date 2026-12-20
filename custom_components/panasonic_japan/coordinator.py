@@ -8,14 +8,17 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import (
     PanasonicAPI,
+    PanasonicAPIError,
     PanasonicAuthError,
     PanasonicConnectionError,
-    PanasonicAPIError,
+    PanasonicMaintenanceError,
+    PanasonicServerError,
+    PanasonicVersionUnsupportedError,
 )
 from .const import DEFAULT_SCAN_INTERVAL, DOMAIN
 from .cooling_assist import (
@@ -56,6 +59,7 @@ class PanasonicDataUpdateCoordinator(DataUpdateCoordinator):
         self.cooling_assist_time: int = 0
         self.cooling_assist_second: int = 0
         self._cooling_assist_listeners: list[Callable[[], None]] = []
+        self._consecutive_failures: int = 0
 
         super().__init__(
             hass,
@@ -125,18 +129,54 @@ class PanasonicDataUpdateCoordinator(DataUpdateCoordinator):
             self.cooling_assist_second = 0
         self._notify_cooling_assist_listeners()
 
+    async def async_control_device(self, payload: dict[str, Any]) -> dict[str, Any] | None:
+        """Control device with automatic token refresh, safe error handling, and refresh."""
+        try:
+            result = await self.api.control_device(self.appliance_id, payload)
+        except PanasonicAuthError as err:
+            _LOGGER.warning(
+                "Authentication failed during device control; re-authentication is required: %s",
+                err,
+            )
+            self.config_entry.async_start_reauth(self.hass)
+            raise HomeAssistantError(
+                f"Authentication failed while controlling device (re-auth required): {err}"
+            ) from err
+        except PanasonicMaintenanceError as err:
+            raise HomeAssistantError(
+                f"Panasonic service is under maintenance while controlling device: {err}"
+            ) from err
+        except PanasonicVersionUnsupportedError as err:
+            raise HomeAssistantError(
+                f"Client version unsupported while controlling device: {err}"
+            ) from err
+        except PanasonicConnectionError as err:
+            raise HomeAssistantError(
+                f"Network error while controlling device: {err}"
+            ) from err
+        except PanasonicServerError as err:
+            raise HomeAssistantError(
+                f"Temporary server error while controlling device: {err}"
+            ) from err
+        except Exception as err:
+            raise HomeAssistantError(
+                f"Failed to control device: {err}"
+            ) from err
+
+        await self.async_request_refresh()
+        return result
+
     async def async_control_cooling_assist(
         self, mode: str, time_min: int | float = 0, time_sec: int | float = 0
     ) -> None:
-        """Send cooling assist command to the device and refresh status."""
+        """Send cooling assist command to the device and refresh status with auto-recovery."""
         clamped_time, clamped_sec = clamp_cooling_assist_values(mode, time_min, time_sec)
         payload: dict[str, Any] = {"cooloven_mode": mode}
         if mode != "off":
             payload["cooloven_time"] = clamped_time
             payload["cooloven_second"] = clamped_sec
 
-        await self.api.control_device(self.appliance_id, payload)
-        await self.async_request_refresh()
+        await self.async_control_device(payload)
 
     async def async_execute_cooling_assist(self) -> None:
         """Execute cooling assist using currently configured settings."""
@@ -167,8 +207,76 @@ class PanasonicDataUpdateCoordinator(DataUpdateCoordinator):
         _LOGGER.info("Access token refreshed and persisted successfully")
         return True
 
+    def _get_backoff_seconds(
+        self, base_seconds: int = 60, max_seconds: int = 3600
+    ) -> float:
+        """Compute bounded exponential backoff based on consecutive failures."""
+        exponent = max(0, self._consecutive_failures - 1)
+        return float(min(max_seconds, base_seconds * (2**exponent)))
+
+    def _raise_transient_update_failed(
+        self, err: Exception, *, context: str = "fetch"
+    ) -> None:
+        """Record failure and raise UpdateFailed with appropriate retry_after backoff."""
+        self._consecutive_failures += 1
+
+        if isinstance(err, PanasonicMaintenanceError):
+            retry_after = max(600.0, self._get_backoff_seconds(300, 3600))
+            _LOGGER.warning(
+                "Panasonic service maintenance during %s (retry in %ss): %s",
+                context,
+                int(retry_after),
+                err,
+            )
+            raise UpdateFailed(
+                f"Service under maintenance (will retry): {err}",
+                retry_after=retry_after,
+            ) from err
+
+        if isinstance(err, PanasonicVersionUnsupportedError):
+            retry_after = 3600.0
+            _LOGGER.error(
+                "Panasonic API rejected client version/User-Agent during %s (update integration): %s",
+                context,
+                err,
+            )
+            raise UpdateFailed(
+                f"Client version unsupported by API (update required): {err}",
+                retry_after=retry_after,
+            ) from err
+
+        if isinstance(err, PanasonicConnectionError):
+            self.api.handle_connection_error()
+            retry_after = self._get_backoff_seconds(60, 900)
+            raise UpdateFailed(
+                f"Network/timeout error during {context} (will retry): {err}",
+                retry_after=retry_after,
+            ) from err
+
+        if isinstance(err, PanasonicServerError):
+            retry_after = self._get_backoff_seconds(60, 1800)
+            _LOGGER.warning(
+                "Transient server error during %s (retry in %ss): %s",
+                context,
+                int(retry_after),
+                err,
+            )
+            raise UpdateFailed(
+                f"Temporary server error during {context} (will retry): {err}",
+                retry_after=retry_after,
+            ) from err
+
+        if isinstance(err, PanasonicAPIError):
+            raise UpdateFailed(f"Error communicating with API: {err}") from err
+
+        raise UpdateFailed(f"Unexpected error: {err}") from err
+
     async def _async_refresh_and_persist(self) -> bool:
-        """Refresh tokens via the API client and persist them."""
+        """Refresh tokens via the API client and persist them.
+
+        Returns False only on permanent auth rejection or missing refresh token.
+        Transient network/server errors are re-raised so callers avoid false reauth.
+        """
         if not self.api.refresh_token:
             _LOGGER.error("No refresh token available — re-authentication required")
             return False
@@ -180,8 +288,8 @@ class PanasonicDataUpdateCoordinator(DataUpdateCoordinator):
             _LOGGER.error("Token refresh failed: %s — re-authentication required", err)
             return False
         except PanasonicAPIError as err:
-            _LOGGER.error("Unexpected API error refreshing token: %s", err)
-            return False
+            _LOGGER.warning("Transient API error refreshing token (will retry): %s", err)
+            raise
 
         return await self._async_persist_tokens()
 
@@ -200,35 +308,39 @@ class PanasonicDataUpdateCoordinator(DataUpdateCoordinator):
         """Fetch data from Panasonic API with safe token validation and retry."""
         try:
             await self.api.ensure_token_valid()
-        except PanasonicConnectionError as err:
-            self.api.handle_connection_error()
-            raise UpdateFailed(f"Network error during token check (will retry): {err}") from err
         except PanasonicAuthError:
-            if not await self._async_refresh_and_persist():
-                raise UpdateFailed(
+            try:
+                refreshed = await self._async_refresh_and_persist()
+            except Exception as refresh_err:
+                self._raise_transient_update_failed(refresh_err, context="token refresh")
+            if not refreshed:
+                self.config_entry.async_start_reauth(self.hass)
+                raise ConfigEntryAuthFailed(
                     "Access token expired and refresh failed — please re-authenticate"
                 )
+        except Exception as err:
+            self._raise_transient_update_failed(err, context="token check")
 
         try:
-            return await self._fetch_all()
-
+            data = await self._fetch_all()
         except PanasonicAuthError as err:
             _LOGGER.warning("Auth error during fetch — attempting token refresh: %s", err)
-            if await self._async_refresh_and_persist():
-                try:
-                    return await self._fetch_all()
-                except Exception as retry_err:
-                    raise UpdateFailed(
-                        f"API error after token refresh: {retry_err}"
-                    ) from retry_err
-            raise UpdateFailed(f"Authentication failed: {err}") from err
-
-        except PanasonicConnectionError as err:
-            self.api.handle_connection_error()
-            raise UpdateFailed(f"Network error (will retry): {err}") from err
-
-        except PanasonicAPIError as err:
-            raise UpdateFailed(f"Error communicating with API: {err}") from err
-
+            try:
+                refreshed = await self._async_refresh_and_persist()
+            except Exception as refresh_err:
+                self._raise_transient_update_failed(refresh_err, context="token refresh")
+            if not refreshed:
+                self.config_entry.async_start_reauth(self.hass)
+                raise ConfigEntryAuthFailed(f"Authentication failed: {err}") from err
+            try:
+                data = await self._fetch_all()
+            except PanasonicAuthError as retry_err:
+                self.config_entry.async_start_reauth(self.hass)
+                raise ConfigEntryAuthFailed(f"Authentication failed after refresh: {retry_err}") from retry_err
+            except Exception as retry_err:
+                self._raise_transient_update_failed(retry_err, context="retry fetch")
         except Exception as err:
-            raise UpdateFailed(f"Unexpected error: {err}") from err
+            self._raise_transient_update_failed(err, context="fetch")
+
+        self._consecutive_failures = 0
+        return data

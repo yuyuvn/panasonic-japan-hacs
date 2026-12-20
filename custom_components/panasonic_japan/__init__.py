@@ -1,14 +1,17 @@
 """Panasonic Japan integration setup."""
 from __future__ import annotations
 
+import asyncio
 import logging
+from pathlib import Path
 
-from homeassistant.components.http import StaticPathConfig
+from homeassistant.components.frontend import add_extra_js_url
 from homeassistant.const import CONF_ACCESS_TOKEN
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.typing import ConfigType
 
 from .api import PanasonicAPI
 from .const import DOMAIN, EOJ_NAME_MAP, PLATFORMS
@@ -19,6 +22,87 @@ from .services import async_register_services, async_unregister_services
 from .utils import normalize_eoj
 
 _LOGGER = logging.getLogger(__name__)
+_CARD_URL = "/panasonic_japan_assets/panasonic-cooloven-card.js"
+_TRANSLATIONS_URL = "/panasonic_japan_assets/translations"
+_CARD_PATH_REGISTERED = f"{DOMAIN}_card_path_registered"
+_LOVELACE_RESOURCE_LOCK = f"{DOMAIN}_lovelace_resource_lock"
+
+
+async def _async_register_static_paths_once(hass: HomeAssistant) -> None:
+    """Register static paths for the Lovelace card and translations once."""
+    if hass.data.get(_CARD_PATH_REGISTERED):
+        return
+
+    base_dir = Path(__file__).parent
+    card_path = str(base_dir / "frontend" / "panasonic-cooloven-card.js")
+    translations_path = str(base_dir / "translations")
+
+    async_register_paths = getattr(hass.http, "async_register_static_paths", None)
+    if async_register_paths is not None:
+        from homeassistant.components.http import StaticPathConfig
+
+        await async_register_paths([
+            StaticPathConfig(_CARD_URL, card_path, cache_headers=False),
+            StaticPathConfig(_TRANSLATIONS_URL, translations_path, cache_headers=False),
+        ])
+    else:
+        hass.http.register_static_path(_CARD_URL, card_path, False)
+        hass.http.register_static_path(_TRANSLATIONS_URL, translations_path, False)
+
+    hass.data[_CARD_PATH_REGISTERED] = True
+
+
+async def _async_register_lovelace_resource(hass: HomeAssistant) -> None:
+    """Add the card to Storage-mode Lovelace resources when available."""
+    lock = hass.data.get(_LOVELACE_RESOURCE_LOCK)
+    if lock is None:
+        lock = hass.data[_LOVELACE_RESOURCE_LOCK] = asyncio.Lock()
+
+    async with lock:
+        try:
+            lovelace_data = hass.data.get("lovelace")
+            if lovelace_data is None:
+                _LOGGER.debug("Lovelace is not set up; deferring card resource registration")
+                return
+
+            if getattr(lovelace_data, "resource_mode", None) != "storage":
+                _LOGGER.debug(
+                    "Lovelace is not in Storage mode; leaving card resource configuration unchanged"
+                )
+                return
+
+            resources = getattr(lovelace_data, "resources", None)
+            get_info = getattr(resources, "async_get_info", None)
+            get_items = getattr(resources, "async_items", None)
+            create_item = getattr(resources, "async_create_item", None)
+            if not all(callable(method) for method in (get_info, get_items, create_item)):
+                _LOGGER.debug("Lovelace resource collection does not support Storage registration")
+                return
+
+            await get_info()
+            if any(
+                isinstance(item, dict) and item.get("url") == _CARD_URL
+                for item in (get_items() or [])
+            ):
+                _LOGGER.debug("Lovelace resource already registered: %s", _CARD_URL)
+                return
+
+            await create_item({"res_type": "module", "url": _CARD_URL})
+            _LOGGER.debug("Registered Lovelace resource: %s", _CARD_URL)
+        except Exception:
+            _LOGGER.warning(
+                "Unable to register Lovelace resource %s; continuing integration setup",
+                _CARD_URL,
+                exc_info=True,
+            )
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Register the dashboard card and translations for the lifetime of Home Assistant."""
+    await _async_register_static_paths_once(hass)
+    add_extra_js_url(hass, _CARD_URL)
+    await _async_register_lovelace_resource(hass)
+    return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: PanasonicConfigEntry) -> bool:
@@ -100,18 +184,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: PanasonicConfigEntry) ->
 
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
-        await hass.http.async_register_static_paths([
-            StaticPathConfig(
-                "/panasonic_japan_assets/panasonic-cooloven-card.js",
-                hass.config.path("custom_components/panasonic_japan/frontend/panasonic-cooloven-card.js"),
-                cache_headers=False,
-            ),
-            StaticPathConfig(
-                "/panasonic_japan_assets/translations",
-                hass.config.path("custom_components/panasonic_japan/translations"),
-                cache_headers=False,
-            ),
-        ])
+        await _async_register_lovelace_resource(hass)
 
         return True
 

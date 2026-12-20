@@ -25,3 +25,6 @@ env/
 push_credentials.json
 .claude
 .vscode/launch.json
+/reference/popin_aladdin/
+/reference/KitchenPocket/
+/reference/KitchenPocket_new/

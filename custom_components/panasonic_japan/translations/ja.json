@@ -1,6 +1,16 @@
 {
   "config": {
     "step": {
+      "reauth_confirm": {
+        "title": "Panasonic Japan の再認証",
+        "description": "Panasonic アカウントの認証有効期限が切れました。連携を復旧するため再認証を行ってください。\n\n**手順 1:** [ログインページ]({login_url}) をクリックするか、以下の URL をコピーしてブラウザで開いてください:\n\n**ログイン URL:**\n`{login_url}`\n\n**手順 2:** ログイン後、リダイレクト先のコールバック URL 全体をコピーし、以下に貼り付けてください。",
+        "data": {
+          "callback_url": "コールバック URL"
+        },
+        "data_description": {
+          "callback_url": "ログイン後に取得したコールバック URL 全体を貼り付けてください"
+        }
+      },
       "reconfigure_callback": {
         "title": "Panasonic Japan の再認証",
         "description": "Panasonic アカウントを再認証してアクセストークンを更新します。\n\n**手順 1:** [ログインページ]({login_url}) をクリックするか、以下の URL をコピーしてブラウザで開いてください:\n\n**ログイン URL:**\n`{login_url}`\n\n**手順 2:** ログイン後、リダイレクト先のコールバック URL 全体をコピーし、以下に貼り付けてください。",
@@ -42,7 +52,8 @@
       "unknown": "予期しないエラーが発生しました"
     },
     "abort": {
-      "already_configured": "このアカウントは既に設定済みです"
+      "already_configured": "このアカウントは既に設定済みです",
+      "reauth_successful": "再認証が完了しました"
     }
   },
   "entity": {
