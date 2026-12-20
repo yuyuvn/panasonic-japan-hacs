@@ -2,13 +2,21 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import asyncio
+import inspect
 import logging
-from typing import Any
+from typing import Any, Callable
 
-from .api import PanasonicAPI
+from .api import (
+    PanasonicAPI,
+    PanasonicAPIError,
+    PanasonicAuthError,
+    PanasonicMaintenanceError,
+    PanasonicVersionUnsupportedError,
+)
 from .const import EOJ_FRIDGE
 
 _LOGGER = logging.getLogger(__name__)
+_AI_ECONAVI_CONDITION_KINDS = ("house_sitting", "pre_cooling", "winter_setting")
 
 
 class BaseApplianceHandler(ABC):
@@ -18,7 +26,13 @@ class BaseApplianceHandler(ABC):
         self.api = api_client
 
     @abstractmethod
-    async def fetch_all_data(self, appliance_id: str, push_term_id: str = "") -> dict[str, Any]:
+    async def fetch_all_data(
+        self,
+        appliance_id: str,
+        push_term_id: str = "",
+        *,
+        cached_mac_address: str | None = None,
+    ) -> dict[str, Any]:
         """該当家電に必要な全データを一括取得する抽象メソッド"""
         pass
 
@@ -26,8 +40,41 @@ class BaseApplianceHandler(ABC):
 class RefrigeratorHandler(BaseApplianceHandler):
     """冷蔵庫（EOJ: 03B7）専用のAPIハンドラー"""
 
-    async def fetch_all_data(self, appliance_id: str, push_term_id: str = "") -> dict[str, Any]:
-        # aiohttp により 6 つのエンドポイントを非同期に完全並列取得
+    async def _fetch_optional(
+        self,
+        fn: Callable[..., Any] | None,
+        *args: Any,
+        label: str,
+    ) -> dict[str, Any]:
+        """Safely invoke an optional endpoint without failing overall polling."""
+        if not callable(fn):
+            return {}
+        try:
+            result = fn(*args)
+            if inspect.isawaitable(result):
+                result = await result
+            return result if isinstance(result, dict) else {}
+        except (
+            PanasonicAuthError,
+            PanasonicMaintenanceError,
+            PanasonicVersionUnsupportedError,
+        ):
+            raise
+        except PanasonicAPIError as err:
+            _LOGGER.debug("Optional fetch '%s' failed cleanly: %s", label, err)
+            return {}
+        except Exception as err:
+            _LOGGER.debug("Optional fetch '%s' raised unexpected error: %s", label, err)
+            return {}
+
+    async def fetch_all_data(
+        self,
+        appliance_id: str,
+        push_term_id: str = "",
+        *,
+        cached_mac_address: str | None = None,
+    ) -> dict[str, Any]:
+        # aiohttp により 6 つの基本エンドポイントを非同期に完全並列取得
         (
             device_status,
             device_settings,
@@ -58,6 +105,75 @@ class RefrigeratorHandler(BaseApplianceHandler):
                 if isinstance(spec, dict) and "spec_id" in spec:
                     specs_dict[spec["spec_id"]] = spec.get("spec_value")
 
+        # 診断・AI系オプションエンドポイントを個別分離して並列取得
+        error_task = self._fetch_optional(
+            getattr(self.api, "get_device_error", None),
+            appliance_id,
+            label="device_error",
+        )
+        mac_task = (
+            asyncio.sleep(0, result={"macAddress": cached_mac_address})
+            if cached_mac_address
+            else self._fetch_optional(
+                getattr(self.api, "get_device_mac_address", None),
+                appliance_id,
+                label="mac_address",
+            )
+        )
+        ai_cooling_supported = (not functions_dict) or functions_dict.get("aiCooling", False)
+        ai_cooling_task = (
+            self._fetch_optional(
+                getattr(self.api, "get_ai_cooling_settings", None),
+                appliance_id,
+                label="ai_cooling",
+            )
+            if ai_cooling_supported
+            else asyncio.sleep(0, result={})
+        )
+        ai_econavi_supported = (not functions_dict) or functions_dict.get("houseSitting", False)
+        ai_econavi_task = (
+            self._fetch_optional(
+                getattr(self.api, "get_ai_econavi_settings", None),
+                appliance_id,
+                push_term_id,
+                label="ai_econavi",
+            )
+            if ai_econavi_supported
+            else asyncio.sleep(0, result={})
+        )
+        condition_tasks = [
+            self._fetch_optional(
+                getattr(self.api, "get_ai_econavi_condition", None),
+                appliance_id,
+                kind,
+                push_term_id,
+                label=f"ai_econavi_condition:{kind}",
+            )
+            if ai_econavi_supported
+            else asyncio.sleep(0, result={})
+            for kind in _AI_ECONAVI_CONDITION_KINDS
+        ]
+
+        device_error, mac_data, ai_cooling, ai_econavi, *condition_results = await asyncio.gather(
+            error_task,
+            mac_task,
+            ai_cooling_task,
+            ai_econavi_task,
+            *condition_tasks,
+        )
+
+        mac_address = ""
+        if isinstance(mac_data, dict):
+            mac_address = str(mac_data.get("macAddress") or cached_mac_address or "")
+        elif cached_mac_address:
+            mac_address = cached_mac_address
+
+        ai_econavi_conditions = {
+            kind: res
+            for kind, res in zip(_AI_ECONAVI_CONDITION_KINDS, condition_results)
+            if isinstance(res, dict) and res
+        }
+
         return {
             "device_status": merged_status,
             "notification_settings": notification_settings if isinstance(notification_settings, dict) else {},
@@ -66,12 +182,23 @@ class RefrigeratorHandler(BaseApplianceHandler):
             "functions": functions_dict,
             "specs": specs_dict,
             "raw_functions": device_functions if isinstance(device_functions, dict) else {},
+            "device_error": device_error if isinstance(device_error, dict) else {},
+            "mac_address": mac_address,
+            "ai_cooling": ai_cooling if isinstance(ai_cooling, dict) else {},
+            "ai_econavi": ai_econavi if isinstance(ai_econavi, dict) else {},
+            "ai_econavi_conditions": ai_econavi_conditions,
         }
 
 class DefaultApplianceHandler(BaseApplianceHandler):
     """未対応の eoj 向けフォールバックハンドラー"""
 
-    async def fetch_all_data(self, appliance_id: str, push_term_id: str = "") -> dict[str, Any]:
+    async def fetch_all_data(
+        self,
+        appliance_id: str,
+        push_term_id: str = "",
+        *,
+        cached_mac_address: str | None = None,
+    ) -> dict[str, Any]:
         _LOGGER.warning("Unsupported EOJ code: returning empty status")
         return {
             "device_status": {},

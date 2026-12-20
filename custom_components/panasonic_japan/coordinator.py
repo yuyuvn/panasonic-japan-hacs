@@ -60,6 +60,7 @@ class PanasonicDataUpdateCoordinator(DataUpdateCoordinator):
         self.cooling_assist_second: int = 0
         self._cooling_assist_listeners: list[Callable[[], None]] = []
         self._consecutive_failures: int = 0
+        self._cached_mac_address: str | None = None
 
         super().__init__(
             hass,
@@ -129,42 +130,96 @@ class PanasonicDataUpdateCoordinator(DataUpdateCoordinator):
             self.cooling_assist_second = 0
         self._notify_cooling_assist_listeners()
 
-    async def async_control_device(self, payload: dict[str, Any]) -> dict[str, Any] | None:
-        """Control device with automatic token refresh, safe error handling, and refresh."""
+    async def _async_execute_control(
+        self, action_coro: Any, *, action_desc: str = "controlling device"
+    ) -> dict[str, Any] | None:
+        """Execute a device control call with standardized auth/maintenance/error handling."""
         try:
-            result = await self.api.control_device(self.appliance_id, payload)
+            result = await action_coro
         except PanasonicAuthError as err:
             _LOGGER.warning(
-                "Authentication failed during device control; re-authentication is required: %s",
+                "Authentication failed while %s; re-authentication is required: %s",
+                action_desc,
                 err,
             )
             self.config_entry.async_start_reauth(self.hass)
             raise HomeAssistantError(
-                f"Authentication failed while controlling device (re-auth required): {err}"
+                f"Authentication failed while {action_desc} (re-auth required): {err}"
             ) from err
         except PanasonicMaintenanceError as err:
             raise HomeAssistantError(
-                f"Panasonic service is under maintenance while controlling device: {err}"
+                f"Panasonic service is under maintenance while {action_desc}: {err}"
             ) from err
         except PanasonicVersionUnsupportedError as err:
             raise HomeAssistantError(
-                f"Client version unsupported while controlling device: {err}"
+                f"Client version unsupported while {action_desc}: {err}"
             ) from err
         except PanasonicConnectionError as err:
             raise HomeAssistantError(
-                f"Network error while controlling device: {err}"
+                f"Network error while {action_desc}: {err}"
             ) from err
         except PanasonicServerError as err:
             raise HomeAssistantError(
-                f"Temporary server error while controlling device: {err}"
+                f"Temporary server error while {action_desc}: {err}"
             ) from err
         except Exception as err:
             raise HomeAssistantError(
-                f"Failed to control device: {err}"
+                f"Failed while {action_desc}: {err}"
             ) from err
 
         await self.async_request_refresh()
         return result
+
+    async def async_control_device(self, payload: dict[str, Any]) -> dict[str, Any] | None:
+        """Control device with automatic token refresh, safe error handling, and refresh."""
+        return await self._async_execute_control(
+            self.api.control_device(self.appliance_id, payload),
+            action_desc="controlling device",
+        )
+
+    async def async_set_ai_cooling(self, enabled: bool) -> dict[str, Any] | None:
+        """Enable or disable AI Cooling."""
+        return await self._async_execute_control(
+            self.api.update_ai_cooling_settings(self.appliance_id, enabled),
+            action_desc="updating AI Cooling settings",
+        )
+
+    async def async_set_ai_econavi_setting(
+        self, param_name: str, enabled: bool
+    ) -> dict[str, Any] | None:
+        """Update an AI EcoNavi setting item and persist via PUT aieconavi/settings."""
+        current = dict((self.data or {}).get("ai_econavi", {}))
+        param_list = [
+            dict(item)
+            for item in current.get("param_list", [])
+            if isinstance(item, dict)
+        ]
+        updated = False
+        for item in param_list:
+            if item.get("param_name") == param_name:
+                item["param_value"] = bool(enabled)
+                updated = True
+                break
+        if not updated:
+            param_list.append({"param_name": param_name, "param_value": bool(enabled)})
+
+        payload = {
+            "term_id": self.config_entry.data.get("push_term_id", ""),
+            "param_list": param_list,
+        }
+        return await self._async_execute_control(
+            self.api.update_ai_econavi_settings(self.appliance_id, payload),
+            action_desc="updating AI EcoNavi settings",
+        )
+
+    async def async_control_ai_econavi(
+        self, aieconavi_id: str, action: str
+    ) -> dict[str, Any] | None:
+        """Start or stop an AI EcoNavi mode (houseSitting, preCooling, winterSetting)."""
+        return await self._async_execute_control(
+            self.api.control_ai_econavi(self.appliance_id, aieconavi_id, action),
+            action_desc=f"controlling AI EcoNavi ({aieconavi_id})",
+        )
 
     async def async_control_cooling_assist(
         self, mode: str, time_min: int | float = 0, time_sec: int | float = 0
@@ -296,7 +351,19 @@ class PanasonicDataUpdateCoordinator(DataUpdateCoordinator):
     async def _fetch_all(self) -> dict:
         """Fetch all device data from the API via handler."""
         push_term_id = self.config_entry.data.get("push_term_id", "")
-        data = await self.handler.fetch_all_data(self.appliance_id, push_term_id)
+        if self._cached_mac_address:
+            data = await self.handler.fetch_all_data(
+                self.appliance_id,
+                push_term_id,
+                cached_mac_address=self._cached_mac_address,
+            )
+        else:
+            data = await self.handler.fetch_all_data(self.appliance_id, push_term_id)
+
+        mac_address = data.get("mac_address")
+        if isinstance(mac_address, str) and mac_address:
+            self._cached_mac_address = mac_address
+
         data.update({
             "appliance_id": self.appliance_id,
             "product_code": self.product_code,

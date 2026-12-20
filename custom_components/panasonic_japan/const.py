@@ -66,6 +66,7 @@ from homeassistant.const import Platform
 # サポートするプラットフォーム定義
 PLATFORMS: list[Platform] = [
     Platform.SENSOR,
+    Platform.BINARY_SENSOR,
     Platform.SWITCH,
     Platform.SELECT,
     Platform.NUMBER,

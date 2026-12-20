@@ -6,6 +6,7 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util import dt as dt_util
@@ -37,6 +38,8 @@ async def async_setup_entry(
                 sensors.append(PanasonicCoolovenStateSensor(coordinator))
             if coordinator.is_function_supported("doorOpenInfo", default=True):
                 sensors.append(PanasonicDoorOpenSensor(coordinator))
+            if (coordinator.data or {}).get("mac_address"):
+                sensors.append(PanasonicMacAddressSensor(coordinator))
 
     async_add_entities(sensors)
 
@@ -125,6 +128,9 @@ class PanasonicOperationModeSensor(PanasonicSensor):
                 "outage_prepare": device_status.get("outage_prepare_status", False),
             }
         )
+        ai_econavi_conditions = data.get("ai_econavi_conditions")
+        if isinstance(ai_econavi_conditions, dict) and ai_econavi_conditions:
+            attrs["ai_econavi_conditions"] = ai_econavi_conditions
         return attrs
 
 
@@ -217,3 +223,22 @@ class PanasonicDoorOpenSensor(PanasonicSensor):
             "average_open_count": weekly_data.get("average_open_count", 0),
         })
         return attrs
+
+
+class PanasonicMacAddressSensor(PanasonicSensor):
+    """Diagnostic sensor for refrigerator MAC address."""
+
+    _attr_translation_key = "mac_address"
+    _attr_icon = "mdi:lan"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator: PanasonicDataUpdateCoordinator) -> None:
+        """Initialize."""
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{coordinator.appliance_id}_mac_address"
+
+    @property
+    def native_value(self) -> str | None:
+        """Return the refrigerator MAC address."""
+        mac_address = (self.coordinator.data or {}).get("mac_address")
+        return mac_address if isinstance(mac_address, str) and mac_address else None

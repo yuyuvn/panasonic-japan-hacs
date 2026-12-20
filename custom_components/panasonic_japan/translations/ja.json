@@ -170,6 +170,14 @@
       "door_open_count": {
         "name": "ドア開閉回数",
         "unit_of_measurement": "回"
+      },
+      "mac_address": {
+        "name": "MAC アドレス"
+      }
+    },
+    "binary_sensor": {
+      "device_error": {
+        "name": "機器エラー"
       }
     },
     "number": {
@@ -215,6 +223,30 @@
       },
       "notify_door_open": {
         "name": "通知設定：ドアモニター"
+      },
+      "ai_cooling": {
+        "name": "AI 冷却"
+      },
+      "ai_econavi_house_sitting": {
+        "name": "AI エコナビ：お留守番通知"
+      },
+      "ai_econavi_house_sitting_auto": {
+        "name": "AI エコナビ：お留守番自動"
+      },
+      "ai_econavi_pre_cooling": {
+        "name": "AI エコナビ：お買い物予冷通知"
+      },
+      "ai_econavi_pre_cooling_auto": {
+        "name": "AI エコナビ：お買い物予冷自動"
+      },
+      "house_sitting_control": {
+        "name": "お留守番モード"
+      },
+      "pre_cooling_control": {
+        "name": "お買い物予冷モード"
+      },
+      "winter_setting_control": {
+        "name": "冬モード設定"
       }
     }
   },
