@@ -246,10 +246,14 @@ class PanasonicCoolovenCard extends HTMLElement {
   getCardSize() { return 3; }
 }
 
-customElements.define('panasonic-cooloven-card', PanasonicCoolovenCard);
+if (!customElements.get('panasonic-cooloven-card')) {
+  customElements.define('panasonic-cooloven-card', PanasonicCoolovenCard);
+}
 window.customCards = window.customCards || [];
-window.customCards.push({
-  type: 'panasonic-cooloven-card',
-  name: 'Panasonic Cooloven Card',
-  description: 'Custom card with manual input clamping and truncation logic.'
-});
+if (!window.customCards.some((card) => card.type === 'panasonic-cooloven-card')) {
+  window.customCards.push({
+    type: 'panasonic-cooloven-card',
+    name: 'Panasonic Cooloven Card',
+    description: 'Custom card with manual input clamping and truncation logic.'
+  });
+}

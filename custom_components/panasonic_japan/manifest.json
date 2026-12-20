@@ -3,7 +3,7 @@
   "name": "Panasonic Japan Kitchen Appliances",
   "codeowners": ["@ska-system"],
   "config_flow": true,
-  "dependencies": [],
+  "dependencies": ["frontend"],
   "documentation": "https://github.com/ska-system/panasonic-japan-hacs",
   "integration_type": "hub",
   "iot_class": "cloud_push",
