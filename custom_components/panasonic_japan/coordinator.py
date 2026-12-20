@@ -348,6 +348,49 @@ class PanasonicDataUpdateCoordinator(DataUpdateCoordinator):
 
         return await self._async_persist_tokens()
 
+    _RESOLVED_ERROR_MESSAGES = frozenset({"エラーは解消されています。"})
+
+    @classmethod
+    def _normalize_error_info(cls, raw_error_info: Any) -> dict[str, Any]:
+        """Filter out resolved/empty error records and recompute counts."""
+        if not isinstance(raw_error_info, dict):
+            return {
+                "has_error": False,
+                "error_count": 0,
+                "errors": [],
+                "error_codes": [],
+                "error_messages": [],
+            }
+
+        raw_errors = raw_error_info.get("errors")
+        if not isinstance(raw_errors, list):
+            raw_errors = []
+
+        active_errors: list[dict[str, Any]] = []
+        error_codes: list[str] = []
+        error_messages: list[str] = []
+
+        for item in raw_errors:
+            if not isinstance(item, dict):
+                continue
+            code = str(item.get("error_code") or "").strip()
+            message = str(item.get("error_message") or "").strip()
+            if not code and message in cls._RESOLVED_ERROR_MESSAGES:
+                continue
+            active_errors.append(item)
+            if code:
+                error_codes.append(code)
+            if message:
+                error_messages.append(message)
+
+        normalized = dict(raw_error_info)
+        normalized["errors"] = active_errors
+        normalized["error_codes"] = error_codes
+        normalized["error_messages"] = error_messages
+        normalized["error_count"] = len(active_errors)
+        normalized["has_error"] = len(active_errors) > 0
+        return normalized
+        
     async def _fetch_all(self) -> dict:
         """Fetch all device data from the API via handler."""
         push_term_id = self.config_entry.data.get("push_term_id", "")
@@ -363,6 +406,9 @@ class PanasonicDataUpdateCoordinator(DataUpdateCoordinator):
         mac_address = data.get("mac_address")
         if isinstance(mac_address, str) and mac_address:
             self._cached_mac_address = mac_address
+
+        if "error_info" in data:
+            data["error_info"] = self._normalize_error_info(data.get("error_info"))
 
         data.update({
             "appliance_id": self.appliance_id,
