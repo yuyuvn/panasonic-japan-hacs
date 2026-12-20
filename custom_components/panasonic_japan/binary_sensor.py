@@ -45,15 +45,29 @@ class PanasonicDeviceErrorBinarySensor(PanasonicEntity, BinarySensorEntity):
         super().__init__(coordinator)
         self._attr_unique_id = f"{coordinator.appliance_id}_device_error"
 
+    _RESOLVED_ERROR_MESSAGES = frozenset({"エラーは解消されています。"})
+
     def _error_list(self) -> list[dict[str, Any]]:
         data = self.coordinator.data or {}
-        device_error = data.get("device_error", {})
-        if not isinstance(device_error, dict):
-            return []
-        errors = device_error.get("error_list")
-        if not isinstance(errors, list):
-            return []
-        return [item for item in errors if isinstance(item, dict)]
+        device_error = data.get("device_error")
+        errors: list[Any] = []
+        if isinstance(device_error, dict) and isinstance(device_error.get("error_list"), list):
+            errors = device_error["error_list"]
+        else:
+            error_info = data.get("error_info")
+            if isinstance(error_info, dict) and isinstance(error_info.get("errors"), list):
+                errors = error_info["errors"]
+
+        active_errors: list[dict[str, Any]] = []
+        for item in errors:
+            if not isinstance(item, dict):
+                continue
+            code = str(item.get("error_code") or "").strip()
+            message = str(item.get("error_message") or "").strip()
+            if not code and message in self._RESOLVED_ERROR_MESSAGES:
+                continue
+            active_errors.append(item)
+        return active_errors
 
     @property
     def is_on(self) -> bool:
