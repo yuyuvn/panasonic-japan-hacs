@@ -367,3 +367,167 @@ async def test_entities_diagnostics_device_info_and_ai_switches():
     coord.api.control_ai_econavi.assert_awaited_with("fridge_1", "houseSitting", "start")
     await by_key["pre_cooling_control"].async_turn_off()
     coord.api.control_ai_econavi.assert_awaited_with("fridge_1", "preCooling", "stop")
+
+
+@pytest.mark.parametrize(
+    "error_records",
+    [
+        [{"error_code": "", "error_message": "エラーは解消されています。"}],
+        [{"error_code": None, "error_message": "  エラーは解消されています  "}],
+        [{"error_code": "   ", "error_message": "エラーは解消されています。　"}],
+        [{}],
+        [{"error_code": "", "error_message": "   "}],
+        [{"error_code": None, "error_message": None}],
+    ],
+)
+def test_device_error_resolved_and_empty_records_are_filtered(error_records):
+    """Resolved messages (with/without trailing '。') and empty records yield is_on=False."""
+    coord = _make_coord({"device_status": {}, "device_error": {"error_list": error_records}})
+    sensor = PanasonicDeviceErrorBinarySensor(coord)
+
+    assert sensor.is_on is False
+    assert sensor.extra_state_attributes == {
+        "error_count": 0,
+        "error_codes": [],
+        "error_messages": [],
+        "errors": [],
+    }
+
+
+def test_device_error_mixed_resolved_and_active_counts_only_active():
+    """Mixed resolved, empty, and active errors report only active errors."""
+    coord = _make_coord(
+        {
+            "device_status": {},
+            "device_error": {
+                "error_list": [
+                    {"error_code": "", "error_message": "エラーは解消されています。"},
+                    {"error_code": "", "error_message": ""},
+                    {"error_code": " U04 ", "error_message": " Filter error "},
+                ]
+            },
+        }
+    )
+    sensor = PanasonicDeviceErrorBinarySensor(coord)
+
+    assert sensor.is_on is True
+    attrs = sensor.extra_state_attributes
+    assert attrs["error_count"] == 1
+    assert attrs["error_codes"] == ["U04"]
+    assert attrs["error_messages"] == ["Filter error"]
+    assert len(attrs["errors"]) == 1
+
+
+def test_device_error_boundary_cases_for_code_and_message():
+    """Boundary cases: code-only, message-only, and non-empty code with resolved text."""
+    # 1. Code present, message empty -> active error
+    coord_code_only = _make_coord(
+        {
+            "device_status": {},
+            "device_error": {"error_list": [{"error_code": "H01", "error_message": ""}]},
+        }
+    )
+    s1 = PanasonicDeviceErrorBinarySensor(coord_code_only)
+    assert s1.is_on is True
+    assert s1.extra_state_attributes["error_count"] == 1
+    assert s1.extra_state_attributes["error_codes"] == ["H01"]
+    assert s1.extra_state_attributes["error_messages"] == []
+
+    # 2. Code empty, non-resolved message -> active error
+    coord_msg_only = _make_coord(
+        {
+            "device_status": {},
+            "device_error": {"error_list": [{"error_code": "", "error_message": "点検が必要です"}]},
+        }
+    )
+    s2 = PanasonicDeviceErrorBinarySensor(coord_msg_only)
+    assert s2.is_on is True
+    assert s2.extra_state_attributes["error_count"] == 1
+    assert s2.extra_state_attributes["error_codes"] == []
+    assert s2.extra_state_attributes["error_messages"] == ["点検が必要です"]
+
+    # 3. Code non-empty + resolved message -> preserved as active (not code rule maintained)
+    coord_code_with_resolved_msg = _make_coord(
+        {
+            "device_status": {},
+            "device_error": {
+                "error_list": [{"error_code": "H99", "error_message": "エラーは解消されています。"}]
+            },
+        }
+    )
+    s3 = PanasonicDeviceErrorBinarySensor(coord_code_with_resolved_msg)
+    assert s3.is_on is True
+    assert s3.extra_state_attributes["error_codes"] == ["H99"]
+
+
+async def test_coordinator_normalizes_both_device_error_and_error_info():
+    """Coordinator._fetch_all and _normalize_error_info filter resolved/empty items on both structures."""
+    coord = _make_coord({})
+    coord.handler = MagicMock()
+    coord.handler.fetch_all_data = AsyncMock(
+        return_value={
+            "device_error": {
+                "appliance_id": "fridge_1",
+                "error_list": [
+                    {"error_code": "", "error_message": "エラーは解消されています。"},
+                    {"error_code": "", "error_message": ""},
+                    {"error_code": "H01", "error_message": "Sensor error"},
+                ],
+            },
+            "error_info": {
+                "errors": [
+                    {"error_code": "", "error_message": "エラーは解消されています"},
+                    {"error_code": "U04", "error_message": "Filter error"},
+                ]
+            },
+        }
+    )
+
+    data = await coord._fetch_all()
+    assert data["device_error"]["appliance_id"] == "fridge_1"
+    assert data["device_error"]["error_list"] == [
+        {"error_code": "H01", "error_message": "Sensor error"}
+    ]
+    assert data["error_info"]["has_error"] is True
+    assert data["error_info"]["error_count"] == 1
+    assert data["error_info"]["error_codes"] == ["U04"]
+    assert data["error_info"]["error_messages"] == ["Filter error"]
+
+    # Fallback via error_info.errors on binary sensor
+    coord.data = {
+        "device_status": {},
+        "error_info": {
+            "errors": [{"error_code": None, "error_message": "エラーは解消されています"}]
+        },
+    }
+    sensor = PanasonicDeviceErrorBinarySensor(coord)
+    assert sensor.is_on is False
+    assert sensor.extra_state_attributes["error_count"] == 0
+
+
+@pytest.mark.parametrize(
+    "bad_data",
+    [
+        {"device_status": None, "device_error": None},
+        {"device_status": "invalid", "device_error": {}},
+        {"device_status": {}, "device_error": {"error_list": None}},
+        {"device_status": {}, "device_error": {"error_list": [None, "bad", 123, {}]}},
+        {"device_status": None, "error_info": None},
+        {"device_status": None, "error_info": {"errors": [None, "bad", {}]}},
+    ],
+)
+def test_device_error_handles_malformed_and_none_data_safely(bad_data):
+    """Malformed inputs and device_status=None do not raise and evaluate to is_on=False."""
+    coord = _make_coord(bad_data)
+    sensor = PanasonicDeviceErrorBinarySensor(coord)
+
+    assert sensor.is_on is False
+    assert sensor.extra_state_attributes == {
+        "error_count": 0,
+        "error_codes": [],
+        "error_messages": [],
+        "errors": [],
+    }
+    normalized = PanasonicDataUpdateCoordinator._normalize_error_info(bad_data.get("error_info"))
+    assert normalized["has_error"] is False
+    assert normalized["error_count"] == 0
