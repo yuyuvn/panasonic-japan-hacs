@@ -170,6 +170,14 @@
       "door_open_count": {
         "name": "Door Open Count",
         "unit_of_measurement": "times"
+      },
+      "mac_address": {
+        "name": "MAC Address"
+      }
+    },
+    "binary_sensor": {
+      "device_error": {
+        "name": "Device Error"
       }
     },
     "number": {
@@ -215,6 +223,30 @@
       },
       "notify_door_open": {
         "name": "Notification: Door Open"
+      },
+      "ai_cooling": {
+        "name": "AI Cooling"
+      },
+      "ai_econavi_house_sitting": {
+        "name": "AI ECONAVI: House Sitting Notification"
+      },
+      "ai_econavi_house_sitting_auto": {
+        "name": "AI ECONAVI: House Sitting Auto"
+      },
+      "ai_econavi_pre_cooling": {
+        "name": "AI ECONAVI: Pre-Cooling Notification"
+      },
+      "ai_econavi_pre_cooling_auto": {
+        "name": "AI ECONAVI: Pre-Cooling Auto"
+      },
+      "house_sitting_control": {
+        "name": "House Sitting Mode"
+      },
+      "pre_cooling_control": {
+        "name": "Pre-Cooling Mode"
+      },
+      "winter_setting_control": {
+        "name": "Winter Setting Mode"
       }
     }
   },

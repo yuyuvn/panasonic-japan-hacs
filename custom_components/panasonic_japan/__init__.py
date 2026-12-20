@@ -165,10 +165,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: PanasonicConfigEntry) ->
             resolved_product_code = coordinator.product_code or product_code
             device_name = f"Panasonic {device_type_name} ({resolved_product_code})"
 
+            mac_address = (coordinator.data or {}).get("mac_address")
+            connections = (
+                {(dr.CONNECTION_NETWORK_MAC, dr.format_mac(mac_address))}
+                if isinstance(mac_address, str) and mac_address
+                else None
+            )
             _LOGGER.debug("Creating device in DeviceRegistry: %s (id: %s)", device_name, appliance_id)
             device_reg.async_get_or_create(
                 config_entry_id=entry.entry_id,
                 identifiers={(DOMAIN, appliance_id)},
+                connections=connections,
                 manufacturer="Panasonic",
                 name=device_name,
                 model=resolved_product_code,
