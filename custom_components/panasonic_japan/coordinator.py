@@ -348,7 +348,27 @@ class PanasonicDataUpdateCoordinator(DataUpdateCoordinator):
 
         return await self._async_persist_tokens()
 
-    _RESOLVED_ERROR_MESSAGES = frozenset({"エラーは解消されています。"})
+    _RESOLVED_ERROR_MESSAGES = frozenset({"エラーは解消されています"})
+
+    @classmethod
+    def filter_active_errors(cls, raw_errors: Any) -> list[dict[str, Any]]:
+        """Filter out invalid, completely empty, and resolved error records."""
+        if not isinstance(raw_errors, list):
+            return []
+
+        active_errors: list[dict[str, Any]] = []
+        for item in raw_errors:
+            if not isinstance(item, dict):
+                continue
+            code = str(item.get("error_code") or "").strip()
+            message = str(item.get("error_message") or "").strip()
+            if not code and (
+                not message
+                or message.rstrip("。").strip() in cls._RESOLVED_ERROR_MESSAGES
+            ):
+                continue
+            active_errors.append(item)
+        return active_errors
 
     @classmethod
     def _normalize_error_info(cls, raw_error_info: Any) -> dict[str, Any]:
@@ -364,24 +384,19 @@ class PanasonicDataUpdateCoordinator(DataUpdateCoordinator):
 
         raw_errors = raw_error_info.get("errors")
         if not isinstance(raw_errors, list):
-            raw_errors = []
+            raw_errors = raw_error_info.get("error_list")
 
-        active_errors: list[dict[str, Any]] = []
-        error_codes: list[str] = []
-        error_messages: list[str] = []
-
-        for item in raw_errors:
-            if not isinstance(item, dict):
-                continue
-            code = str(item.get("error_code") or "").strip()
-            message = str(item.get("error_message") or "").strip()
-            if not code and message in cls._RESOLVED_ERROR_MESSAGES:
-                continue
-            active_errors.append(item)
-            if code:
-                error_codes.append(code)
-            if message:
-                error_messages.append(message)
+        active_errors = cls.filter_active_errors(raw_errors)
+        error_codes = [
+            code
+            for item in active_errors
+            if (code := str(item.get("error_code") or "").strip())
+        ]
+        error_messages = [
+            message
+            for item in active_errors
+            if (message := str(item.get("error_message") or "").strip())
+        ]
 
         normalized = dict(raw_error_info)
         normalized["errors"] = active_errors
@@ -406,6 +421,14 @@ class PanasonicDataUpdateCoordinator(DataUpdateCoordinator):
         mac_address = data.get("mac_address")
         if isinstance(mac_address, str) and mac_address:
             self._cached_mac_address = mac_address
+
+        if isinstance(data.get("device_error"), dict):
+            device_error = dict(data["device_error"])
+            if isinstance(device_error.get("error_list"), list):
+                device_error["error_list"] = self.filter_active_errors(
+                    device_error["error_list"]
+                )
+            data["device_error"] = device_error
 
         if "error_info" in data:
             data["error_info"] = self._normalize_error_info(data.get("error_info"))
